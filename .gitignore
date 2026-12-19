@@ -1,0 +1,16 @@
+.env
+.env.*
+*.key
+*.pem
+*.csv
+*.zip
+*.log
+logs/
+scripts/dags/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/
+.idea/
+.vscode/
+~$*

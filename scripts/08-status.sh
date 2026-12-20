@@ -11,5 +11,5 @@ for group in clickhouse_weather_group airflow_weather_group; do
         echo "$group пока не появилась"
     fi
 done
-curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:28080/health
+curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$LAB8_HTTP/health"
 echo

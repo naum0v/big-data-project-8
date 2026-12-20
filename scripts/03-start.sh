@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 source "$(dirname -- "$0")/common.sh"
 sudo -v
-mkdir -p dags
+mkdir -p "$LAB8_DAGS"
 # При повторном старте существующих контейнеров пароли уже заданы.
 if [[ $(dc ps -a -q airflow-scheduler) && $(dc ps -a -q airflow-triggerer) &&
       $(dc ps -a -q airflow-webserver) && $(dc ps -a -q postgres) &&
@@ -44,7 +44,7 @@ fi
 echo 'Проверяем ClickHouse, Kafka и Airflow...'
 for attempt in {1..60}; do
     if ch --query 'SELECT 1' >/dev/null 2>&1 &&
-       curl --noproxy '*' -fsS --max-time 4 http://127.0.0.1:28080/health 2>/dev/null |
+       curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$LAB8_HTTP/health" 2>/dev/null |
        python3 -c 'import json,sys
 data=json.load(sys.stdin)
 sys.exit(not all(data.get(k,{}).get("status")=="healthy" for k in ("metadatabase","scheduler","triggerer")))' 2>/dev/null &&

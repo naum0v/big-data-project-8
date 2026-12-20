@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 source "$(dirname -- "$0")/common.sh"
 sudo -v
-proxy=${LAB8_PROXY:-http://192.168.56.1:10819}
+proxy=${LAB8_PROXY:-}
 has_image() { sudo docker image inspect "$1" >/dev/null 2>&1; }
 pull_if_missing() {
     has_image "$1" && return 0
-    [[ $(sudo docker info --format '{{.HTTPSProxy}}') == "$proxy" ]] ||
+    [[ -z "$proxy" || $(sudo docker info --format '{{.HTTPSProxy}}') == "$proxy" ]] ||
         fail "Прокси Docker не совпадает с LAB8_PROXY."
     sudo docker pull "$1"
 }
@@ -17,10 +17,12 @@ if ! has_image "$airflow_image"; then
     base=apache/airflow-with-ch-plugin:2.11.2
     has_image "$base" || base=apache/airflow:2.11.2
     pull_if_missing "$base"
-    curl --noproxy '' --proxy "$proxy" --max-time 20 -fsS -o /dev/null \
-        https://pypi.org/simple/apache-airflow-providers-apache-kafka/
+    build_args=()
+    if [[ -n "$proxy" ]]; then
+        build_args=(--build-arg HTTPS_PROXY="$proxy" --build-arg HTTP_PROXY="$proxy")
+    fi
     sudo docker build --pull=false --network=host --build-arg BASE="$base" \
-        --build-arg HTTPS_PROXY="$proxy" --build-arg HTTP_PROXY="$proxy" \
+        "${build_args[@]}" \
         -t "$airflow_image" - < Dockerfile
 fi
 sudo docker run --pull=never --rm --network none -i --entrypoint python "$airflow_image" - <<'PY'

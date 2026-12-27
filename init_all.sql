@@ -166,6 +166,29 @@ SELECT
 FROM staging.weather_raw;
 
 CREATE VIEW IF NOT EXISTS staging.weather_valid_view
+(
+    event_time DateTime('UTC'),
+    city_name LowCardinality(String),
+    temp_c Float64,
+    temp_min_c Float64,
+    temp_max_c Float64,
+    pressure UInt16,
+    humidity UInt8,
+    wind_speed UInt8,
+    wind_deg UInt16,
+    rain_1h Decimal32(2),
+    rain_3h Float64,
+    snow_3h Float64,
+    clouds_all UInt8,
+    weather_id UInt16,
+    weather_main LowCardinality(String),
+    weather_description LowCardinality(String),
+    weather_icon LowCardinality(String),
+    _topic LowCardinality(String),
+    _partition UInt8,
+    _offset UInt64,
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow')
+)
 AS
 SELECT
     toDateTime(assumeNotNull(parsed_time), 'UTC') AS event_time,
@@ -193,6 +216,33 @@ WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
   AND _error IS NULL AND business_error = '';
 
 CREATE VIEW IF NOT EXISTS staging.weather_errors_view
+(
+    dt_iso Nullable(String),
+    city_name Nullable(String),
+    temp Nullable(String),
+    temp_min Nullable(String),
+    temp_max Nullable(String),
+    pressure Nullable(String),
+    humidity Nullable(String),
+    wind_speed Nullable(String),
+    wind_deg Nullable(String),
+    rain_1h Nullable(String),
+    rain_3h Nullable(String),
+    snow_3h Nullable(String),
+    clouds_all Nullable(String),
+    weather_id Nullable(String),
+    weather_main Nullable(String),
+    weather_description Nullable(String),
+    weather_icon Nullable(String),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    error_reason LowCardinality(String),
+    raw_record_inserted_at DateTime64(3, 'Europe/Moscow')
+)
 AS
 SELECT
     dt_iso, city_name, temp, temp_min, temp_max, pressure, humidity,

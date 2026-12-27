@@ -43,7 +43,8 @@ with DAG(
         commit_cadence="end_of_operator",
         max_messages=10000,
         max_batch_size=10000,
-        poll_timeout=6,
+        # Даём Kafka время передать партиции от сенсора к оператору чтения.
+        poll_timeout=15,
     )
 
     trigger_etl = TriggerDagRunOperator(

@@ -1,0 +1,27 @@
+services:
+  clickhouse-single-node:
+    image: clickhouse/clickhouse-server:24.8.14
+    environment:
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_PASSWORD: ${LAB8_CH_PASSWORD:?Set LAB8_CH_PASSWORD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      TZ: Europe/Moscow
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "${VM_IP:-192.168.56.102}:8123:8123"
+      - "127.0.0.1:9000:9000"
+      - "${VM_IP:-192.168.56.102}:9000:9000"
+    volumes:
+      - ch_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "admin", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+volumes:
+  ch_data:

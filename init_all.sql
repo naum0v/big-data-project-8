@@ -6,7 +6,7 @@ CREATE DATABASE IF NOT EXISTS storage;
 CREATE DATABASE IF NOT EXISTS data_marts;
 
 -- Сырые события
--- TTL отсчитываем от загрузки. Наблюдения относятся к 2015–2018 годам.
+-- TTL отсчитываем от загрузки. Наблюдения относятся к 2015-2018 годам.
 CREATE TABLE IF NOT EXISTS staging.weather_raw
 (
     dt_iso Nullable(String),
@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS staging.weather_raw
     _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
     _error Nullable(String),
     _raw_message Nullable(String),
-    record_inserted_at DateTime64(3, 'Europe/Moscow') DEFAULT now64(3, 'Europe/Moscow')
+    record_inserted_at DateTime64(3, 'Europe/Moscow') DEFAULT now64(3, 'Europe/Moscow'),
+    INDEX ix_offset _offset TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(record_inserted_at)
@@ -132,7 +133,6 @@ SELECT
     toFloat64OrNull(trimBoth(clouds_all)) AS n_clouds_all,
     toFloat64OrNull(trimBoth(weather_id)) AS n_weather_id,
     multiIf(
-        _error IS NOT NULL, 'kafka_json_parse_error',
         NOT ifNull(
             length(dt_iso) = 25 AND substring(dt_iso, 23, 1) = ':'
             AND substring(dt_iso, 14, 6) = ':00:00'
@@ -151,8 +151,8 @@ SELECT
         n_temp_min > n_temp OR n_temp > n_temp_max, 'bad_temp_order',
         NOT ifNull(
             match(trimBoth(rain_1h), '^[0-9]{1,7}([.][0-9]{1,2})?$')
-            AND n_rain_3h >= 0 AND isFinite(toFloat64(n_rain_3h))
-            AND n_snow_3h >= 0 AND isFinite(toFloat64(n_snow_3h)), 0), 'bad_precipitation',
+            AND n_rain_3h >= 0 AND isFinite(n_rain_3h)
+            AND n_snow_3h >= 0 AND isFinite(n_snow_3h), 0), 'bad_precipitation',
         ifNull(n_weather_id, -1) NOT IN
             (200,201,202,210,211,300,301,302,310,311,500,501,502,503,520,521,522,531,600,
              601,602,611,612,615,616,620,701,711,721,731,741,761,771,800,801,802,803,804), 'bad_weather_id',
@@ -162,23 +162,24 @@ SELECT
         empty(ifNull(trimBoth(weather_description), '')), 'bad_weather_description',
         NOT match(ifNull(trimBoth(weather_icon), ''), '^(01|02|03|04|09|10|11|13|50)[dn]?$'), 'bad_weather_icon',
         ''
-    ) AS error_reason
+    ) AS business_error
 FROM staging.weather_raw;
 
-CREATE VIEW IF NOT EXISTS staging.weather_valid_view AS
+CREATE VIEW IF NOT EXISTS staging.weather_valid_view
+AS
 SELECT
     toDateTime(assumeNotNull(parsed_time), 'UTC') AS event_time,
     assumeNotNull(city) AS city_name,
-    toFloat64(assumeNotNull(n_temp) - 273.15) AS temp_c,
-    toFloat64(assumeNotNull(n_temp_min) - 273.15) AS temp_min_c,
-    toFloat64(assumeNotNull(n_temp_max) - 273.15) AS temp_max_c,
+    assumeNotNull(n_temp) - 273.15 AS temp_c,
+    assumeNotNull(n_temp_min) - 273.15 AS temp_min_c,
+    assumeNotNull(n_temp_max) - 273.15 AS temp_max_c,
     toUInt16(assumeNotNull(n_pressure)) AS pressure,
     toUInt8(assumeNotNull(n_humidity)) AS humidity,
     toUInt8(assumeNotNull(n_wind_speed)) AS wind_speed,
     toUInt16(assumeNotNull(n_wind_deg)) AS wind_deg,
     assumeNotNull(toDecimal32OrNull(trimBoth(rain_1h), 2)) AS rain_1h,
-    toFloat64(assumeNotNull(n_rain_3h)) AS rain_3h,
-    toFloat64(assumeNotNull(n_snow_3h)) AS snow_3h,
+    assumeNotNull(n_rain_3h) AS rain_3h,
+    assumeNotNull(n_snow_3h) AS snow_3h,
     toUInt8(assumeNotNull(n_clouds_all)) AS clouds_all,
     toUInt16(assumeNotNull(n_weather_id)) AS weather_id,
     assumeNotNull(category) AS weather_main,
@@ -189,19 +190,24 @@ SELECT
 FROM staging.weather_classified
 WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
   AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND error_reason = '';
+  AND _error IS NULL AND business_error = '';
 
-CREATE VIEW IF NOT EXISTS staging.weather_errors_view AS
+CREATE VIEW IF NOT EXISTS staging.weather_errors_view
+AS
 SELECT
     dt_iso, city_name, temp, temp_min, temp_max, pressure, humidity,
     wind_speed, wind_deg, rain_1h, rain_3h, snow_3h, clouds_all,
     weather_id, weather_main, weather_description, weather_icon,
     _topic, _partition, _offset, _message_timestamp, _error, _raw_message,
-    error_reason, record_inserted_at AS raw_record_inserted_at
+    multiIf(
+        _error IS NOT NULL, 'kafka_json_parse_error',
+        business_error
+    ) AS error_reason,
+    record_inserted_at AS raw_record_inserted_at
 FROM staging.weather_classified
 WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
   AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND error_reason != '';
+  AND (_error IS NOT NULL OR business_error != '');
 
 -- Часовая и дневная витрины
 -- На один час бывает несколько описаний погоды с одинаковыми измерениями.
@@ -223,7 +229,20 @@ PARTITION BY toYear(toTimeZone(hour_utc, 'Europe/Madrid'))
 ORDER BY (city_name, hour_utc);
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS data_marts.mv_weather_hourly
-TO data_marts.weather_hourly AS
+TO data_marts.weather_hourly
+(
+    city_name LowCardinality(String),
+    hour_utc DateTime('UTC'),
+    events_s AggregateFunction(count),
+    temp_avg_s AggregateFunction(avg, Float64),
+    temp_min_s AggregateFunction(min, Float64),
+    temp_max_s AggregateFunction(max, Float64),
+    humidity_s AggregateFunction(avg, UInt8),
+    rain_s AggregateFunction(sum, Decimal(9, 2)),
+    wind_s AggregateFunction(max, UInt8),
+    wind_p95_s AggregateFunction(quantileTDigest(0.95), UInt8)
+)
+AS
 SELECT
     city_name, toStartOfHour(event_time) AS hour_utc,
     countState() AS events_s,
@@ -263,7 +282,7 @@ SELECT
     avg(humidity_avg) AS mean_humidity,
     sum(rain_mm) AS total_rain_mm,
     max(wind_max) AS max_wind_speed,
-    quantileTDigest(0.95)(wind_max) AS p95_wind_speed
+    quantileTDigest(0.95)(wind_max) AS p95_hourly_max_wind
 FROM data_marts.weather_hourly_view
 GROUP BY city_name, day;
 
@@ -301,7 +320,34 @@ SETTINGS
     kafka_max_block_size = 10000;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS staging.mv_weather_kafka
-TO staging.weather_raw AS
+TO staging.weather_raw
+(
+    dt_iso Nullable(String),
+    city_name Nullable(String),
+    temp Nullable(String),
+    temp_min Nullable(String),
+    temp_max Nullable(String),
+    pressure Nullable(String),
+    humidity Nullable(String),
+    wind_speed Nullable(String),
+    wind_deg Nullable(String),
+    rain_1h Nullable(String),
+    rain_3h Nullable(String),
+    snow_3h Nullable(String),
+    clouds_all Nullable(String),
+    weather_id Nullable(String),
+    weather_main Nullable(String),
+    weather_description Nullable(String),
+    weather_icon Nullable(String),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    record_inserted_at DateTime64(3, 'Europe/Moscow')
+)
+AS
 SELECT
     dt_iso, city_name, temp, temp_min, temp_max, pressure, humidity,
     wind_speed, wind_deg, rain_1h, rain_3h, snow_3h, clouds_all,

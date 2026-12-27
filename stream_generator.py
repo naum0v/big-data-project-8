@@ -1,87 +1,101 @@
-"""Чтение почасовых наблюдений из CSV и отправка в три партиции Kafka."""
+"""Отправка weather_features.csv в Kafka. Для проверки карантина есть ключ --broken."""
 
 import argparse
 import csv
+import hashlib
 import json
-from collections.abc import Iterator
-from itertools import islice
+import subprocess
 from pathlib import Path
 
-from confluent_kafka import KafkaError, Message, Producer
-
+ROOT = Path(__file__).resolve().parent
+STAND = ROOT / "clickhouse-airflow-kafka-final"
+COMPOSE = STAND / "docker-compose-clickhouse-airflow-kafka-final.yaml"
+TOPIC = "weather_stream"
+CSV_SHA256 = "3566c3c21179d4fc6691eec6d37a6cfe8fe6a4d9e097f95e4fda4a29dc683b18"
 FIELDS = (
-    "dt_iso", "city_name", "temp", "temp_min", "temp_max", "pressure",
-    "humidity", "wind_speed", "wind_deg", "rain_1h", "rain_3h", "snow_3h",
-    "clouds_all", "weather_id", "weather_main", "weather_description", "weather_icon",
-)
+    "dt_iso city_name temp temp_min temp_max pressure humidity wind_speed wind_deg "
+    "rain_1h rain_3h snow_3h clouds_all weather_id weather_main weather_description weather_icon"
+).split()
 
 
-def events(path: Path, start: int, limit: int, inject: bool) -> Iterator[tuple[int, bytes]]:
-    if start < 1 or limit < 1:
-        raise ValueError("Номер первой строки и размер пачки должны быть положительными")
+def check_csv(path: Path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != CSV_SHA256:
+        raise SystemExit("CSV отличается от исходного файла. Проверьте загрузку с Hugging Face.")
+
+
+def messages(path: Path):
     with path.open(encoding="utf-8-sig", newline="") as source:
-        rows = csv.DictReader(source)
-        if tuple(rows.fieldnames or ()) != FIELDS:
-            raise ValueError("Заголовок CSV не соответствует staging.weather_queue")
-        batch = islice(rows, start - 1, start - 1 + limit)
-        for number in range(start, start + limit):
-            row = next(batch, None)
-            if row is None or None in row or None in row.values():
-                raise ValueError(f"Нет полной строки CSV с номером {number}")
-            # Счётчик общий для test и rest. На 50-й строке приоритет у битого JSON.
-            if inject and number % 25 == 0:
-                payload = b'{"broken":'
-            else:
-                if inject and number % 10 == 0:
-                    row = {**row, "humidity": "150"}
-                payload = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
-            yield (number - 1) % 3, payload
+        reader = csv.DictReader(source, strict=True)
+        if reader.fieldnames != FIELDS:
+            raise ValueError("Заголовок CSV не соответствует weather_queue")
+        for number, row in enumerate(reader, 1):
+            if None in row or None in row.values():
+                raise ValueError(f"Неверное число полей в строке {number}")
+            if number % 25 == 0:
+                yield '{"broken":'
+                continue
+            if number % 10 == 0:
+                row["humidity"] = "150"
+            yield json.dumps(row, ensure_ascii=False, separators=(",", ":"))
 
 
-def send(args: argparse.Namespace) -> None:
-    producer = Producer({
-        "bootstrap.servers": args.bootstrap_server,
-        "enable.idempotence": True,
-        "acks": "all",
-        "linger.ms": 10,
-        "delivery.timeout.ms": 60000,
-    })
-    delivered = [0, 0, 0]
-    failures = 0
+def kafka(tool: str):
+    return [
+        "docker", "compose", "-f", str(COMPOSE), "exec", "-T", "kafka",
+        f"/opt/kafka/bin/kafka-{tool}.sh", "--bootstrap-server", "kafka:9092",
+        "--topic", TOPIC,
+    ]
 
-    def on_delivery(error: KafkaError | None, message: Message) -> None:
-        nonlocal failures
-        if error is not None:
-            failures += 1
-            if failures == 1:
-                print(f"Ошибка Kafka: {error}", flush=True)
-        else:
-            delivered[message.partition()] += 1
 
-    try:
-        for part, data in events(args.csv, args.start, args.limit, args.inject):
-            while not failures:
-                try:
-                    producer.produce(args.topic, value=data, partition=part, on_delivery=on_delivery)
-                    producer.poll(0)
-                    break
-                except BufferError:
-                    producer.poll(0.5)
-            if failures:
-                break
-    finally:
-        pending = producer.flush(65)
-        print(f"Подтверждено Kafka: {sum(delivered)}. По партициям 0, 1, 2: {delivered}")
-    if failures or pending or sum(delivered) != args.limit:
-        raise SystemExit("Неполная отправка. Проверь offsets и raw перед повтором.")
+def offsets():
+    output = subprocess.check_output(kafka("get-offsets") + ["--time", "-1"], text=True)
+    result = {}
+    for line in output.splitlines():
+        topic, part, offset = line.split(":")
+        if topic == TOPIC:
+            result[int(part)] = int(offset)
+    if set(result) != {0, 1, 2}:
+        raise RuntimeError("У weather_stream должно быть три партиции")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broken", action="store_true", help="Отправить один битый JSON")
+    args = parser.parse_args()
+    path = ROOT / "weather_features.csv"
+    if not args.broken:
+        check_csv(path)
+    before = offsets()
+    if not args.broken and any(before.values()):
+        raise SystemExit("Топик уже содержит данные. Повторная загрузка CSV отменена.")
+
+    data = ['{"broken":'] if args.broken else messages(path)
+    command = kafka("console-producer") + [
+        "--producer-property", "partitioner.class=org.apache.kafka.clients.producer.RoundRobinPartitioner",
+        "--producer-property", "enable.idempotence=true",
+        "--producer-property", "acks=all",
+    ]
+    sent = 0
+    with subprocess.Popen(command, stdin=subprocess.PIPE, encoding="utf-8") as producer:
+        for payload in data:
+            producer.stdin.write(payload + "\n")
+            sent += 1
+    if producer.returncode:
+        raise SystemExit("Ошибка отправки в Kafka. Проверьте смещения перед повтором.")
+
+    after = offsets()
+    counts = [after[p] - before[p] for p in range(3)]
+    print(f"Отправлено: {sent}. Прирост смещений по партициям: {counts}")
+    if sent != (1 if args.broken else 178396) or sum(counts) != sent:
+        raise SystemExit("Количество событий не совпало с ожидаемым")
+    if not args.broken and min(counts) <= 0:
+        raise SystemExit("Не все три партиции получили данные")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path, default=Path("weather_features.csv"))
-    parser.add_argument("--bootstrap-server", default="kafka:9092")
-    parser.add_argument("--topic", default="weather_stream")
-    parser.add_argument("--start", type=int, default=1)
-    parser.add_argument("--limit", type=int, required=True)
-    parser.add_argument("--inject", action="store_true")
-    send(parser.parse_args())
+    main()

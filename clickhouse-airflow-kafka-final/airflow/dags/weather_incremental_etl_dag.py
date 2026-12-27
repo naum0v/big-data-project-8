@@ -1,7 +1,6 @@
 """Инкрементальная загрузка погоды на основе шаблона преподавателя v3."""
 
 import logging
-import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -39,34 +38,29 @@ def ready_sql(offsets: dict | None) -> str:
     pairs = [(int(part), int(offset)) for part, offset in offsets.items()]
     if any(p not in range(3) or n < 0 for p, n in pairs):
         raise ValueError("Некорректные координаты Kafka")
+    positions = ", ".join(str(n) for _, n in pairs)
     keys = ", ".join(f"({p}, {n})" for p, n in pairs)
     return f"""
         SELECT uniqExact(_partition, _offset) = {len(pairs)}
         FROM staging.weather_raw
-        WHERE _topic = 'weather_stream' AND (_partition, _offset) IN ({keys})
+        WHERE _topic = 'weather_stream'
+          AND _offset IN ({positions}) AND (_partition, _offset) IN ({keys})
     """
 
 
-# Если старый блок стал виден позже, расширяем окно до первого пропущенного ключа.
+# У двух блоков может совпасть миллисекунда вставки. Проверяем её повторно.
 WINDOW_SQL = """
     WITH toInt64({{ var.value.get('weather_last_ok', '0') | int }}) AS previous_ms
-    SELECT
-        if(countIf(missing) = 0, previous_ms,
-           least(previous_ms, minIf(ms, missing) - 1)) AS start_ms,
-        greatest(previous_ms, max(ms)) AS end_ms,
-        countIf(missing) AS pending
-    FROM
-    (
-        SELECT toUnixTimestamp64Milli(record_inserted_at) AS ms,
-               (_topic, _partition, _offset) NOT IN
-               (
-                   SELECT _topic, _partition, _offset FROM storage.weather_clean
-                   UNION ALL
-                   SELECT _topic, _partition, _offset FROM staging.weather_errors
-               ) AS missing
-        FROM staging.weather_raw
-    )
+    SELECT greatest(previous_ms - 1, 0) AS start_ms,
+           greatest(previous_ms, toUnixTimestamp64Milli(max(record_inserted_at))) AS end_ms
+    FROM staging.weather_raw
+    WHERE record_inserted_at >= fromUnixTimestamp64Milli(previous_ms)
 """
+
+
+def bounds(window):
+    start, end = map(int, window[0])
+    return moscow_time(start), moscow_time(end)
 
 
 def moscow_time(ms: int) -> str:
@@ -74,57 +68,45 @@ def moscow_time(ms: int) -> str:
     return f"{moment:%Y-%m-%d %H:%M:%S}.{ms % 1000:03d}"
 
 
-def load_rows(window: list, target: str, view: str, columns: str) -> int:
-    start, end, pending = map(int, window[0])
-    if not pending:
-        return 0
+def load_rows(window, target, view, columns):
+    start, end = bounds(window)
     hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
-    count_sql = f"SELECT count() FROM {target}"
+    interval = f"raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}'"
+    count_sql = f"SELECT count() FROM {target} WHERE {interval}"
     before = hook.get_first(count_sql)[0]
-    # После Clear или retry часть ключей уже может быть записана.
+
+    # При повторе одна из веток уже могла завершить вставку.
     hook.run(f"""
         INSERT INTO {target} ({columns})
         SELECT {columns}
-        FROM staging.{view}(
-            inserted_at_start = '{moscow_time(start)}',
-            inserted_at_end = '{moscow_time(end)}'
-        )
-        WHERE ({KEY}) NOT IN (SELECT {KEY} FROM {target})
+        FROM staging.{view}(inserted_at_start='{start}', inserted_at_end='{end}')
+        WHERE ({KEY}) NOT IN (SELECT {KEY} FROM {target} WHERE {interval})
         LIMIT 1 BY {KEY}
     """)
-    inserted = hook.get_first(count_sql)[0] - before
-    logging.info("%s: добавлено %s строк", target, inserted)
-    return int(inserted)
+    return int(hook.get_first(count_sql)[0] - before)
 
 
-def verify_window(start: int, end: int) -> int:
+def check_balance(window, inserted):
+    start, end = bounds(window)
     hook = ClickHouseHook(clickhouse_conn_id=CLICKHOUSE_CONN_ID)
-    raw_count, invalid_keys = hook.get_first(f"""
-        SELECT sum(n_raw), countIf(n_raw != 1 OR n_processed != 1)
-        FROM
-        (
-            SELECT {KEY}, countIf(raw = 1) AS n_raw, countIf(raw = 0) AS n_processed
-            FROM
-            (
-                SELECT {KEY}, record_inserted_at AS ts, 1 AS raw FROM staging.weather_raw
-                UNION ALL
-                SELECT {KEY}, raw_record_inserted_at AS ts, 0 AS raw FROM {CLEAN}
-                UNION ALL
-                SELECT {KEY}, raw_record_inserted_at AS ts, 0 AS raw FROM {ERRORS}
-            )
-            WHERE toUnixTimestamp64Milli(ts) > {start} AND toUnixTimestamp64Milli(ts) <= {end}
-            GROUP BY {KEY}
-        )
+    raw, clean, errors = hook.get_first(f"""
+        SELECT
+            (SELECT count() FROM staging.weather_raw
+             WHERE record_inserted_at > '{start}' AND record_inserted_at <= '{end}'),
+            (SELECT count() FROM storage.weather_clean
+             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}'),
+            (SELECT count() FROM staging.weather_errors
+             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}')
     """)
-    if invalid_keys:
-        raise ValueError(f"Есть пропуски или дубли по {invalid_keys} ключам Kafka")
-    return int(raw_count)
+    if raw != clean + errors or not 0 <= inserted <= raw:
+        raise ValueError(f"Нарушен баланс: raw={raw}, clean={clean}, errors={errors}")
+    logging.info("Интервал (%s, %s]: %s = %s + %s", start, end, raw, clean, errors)
 
 
 with DAG(
     dag_id="weather_incremental_etl_dag",
     start_date=datetime(2025, 1, 1),
-    schedule=os.getenv("WEATHER_ETL_SCHEDULE") or None,
+    schedule=None,
     catchup=False,
     max_active_runs=1,
     tags=["lab8", "weather", "clickhouse"],
@@ -173,13 +155,8 @@ with DAG(
 
     @task(multiple_outputs=True)
     def check_results(window: list, valid: int, errors: int) -> dict:
-        start, end, pending = map(int, window[0])
-        total = verify_window(start, end)
-        # При повторе вставка могла завершиться до сбоя записи XCom.
-        if not 0 <= valid + errors <= pending <= total:
-            raise ValueError(f"Нарушен баланс: raw={total}, ожидалось={pending}, добавлено={valid + errors}")
-        logging.info("Окно (%s, %s], raw=%s, уже записано=%s",
-                     moscow_time(start), moscow_time(end), total, total - valid - errors)
+        check_balance(window, valid + errors)
+        end = int(window[0][1])
         previous = int(Variable.get("weather_last_ok", default_var="0"))
         if end > previous:
             Variable.set("weather_last_ok", str(end))

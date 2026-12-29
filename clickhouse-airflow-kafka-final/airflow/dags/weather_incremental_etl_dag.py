@@ -92,15 +92,15 @@ def check_balance(window, inserted):
     raw, clean, errors = hook.get_first(f"""
         SELECT
             (SELECT count() FROM staging.weather_raw
-             WHERE record_inserted_at > '{start}' AND record_inserted_at <= '{end}'),
+             WHERE record_inserted_at > '{start}' AND record_inserted_at <= '{end}') AS raw_in_window,
             (SELECT count() FROM storage.weather_clean
-             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}'),
+             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}') AS clean_in_window,
             (SELECT count() FROM staging.weather_errors
-             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}')
+             WHERE raw_record_inserted_at > '{start}' AND raw_record_inserted_at <= '{end}') AS errors_in_window
     """)
     if raw != clean + errors or not 0 <= inserted <= raw:
         raise ValueError(f"Нарушен баланс: raw={raw}, clean={clean}, errors={errors}")
-    logging.info("Интервал (%s, %s]: %s = %s + %s", start, end, raw, clean, errors)
+    logging.info("Всего в интервале (%s, %s]: raw=%s, clean=%s, errors=%s", start, end, raw, clean, errors)
 
 
 with DAG(
@@ -156,6 +156,7 @@ with DAG(
     @task(multiple_outputs=True)
     def check_results(window: list, valid: int, errors: int) -> dict:
         check_balance(window, valid + errors)
+        logging.info("Добавлено за этот запуск: clean=%s, errors=%s", valid, errors)
         end = int(window[0][1])
         previous = int(Variable.get("weather_last_ok", default_var="0"))
         if end > previous:

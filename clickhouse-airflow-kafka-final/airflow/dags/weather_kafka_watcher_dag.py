@@ -41,8 +41,8 @@ with DAG(
         topics=[TOPIC],
         apply_function_batch="weather_callbacks.remember_offsets",
         commit_cadence="end_of_operator",
-        max_messages=10000,
-        max_batch_size=10000,
+        max_messages=100_000,
+        max_batch_size=100_000,
         # Даём Kafka время передать партиции от сенсора к оператору чтения.
         poll_timeout=15,
     )

@@ -114,9 +114,56 @@ ORDER BY (error_reason, raw_record_inserted_at, _partition, _offset);
 
 -- Проверка и преобразование полей
 -- Одна классификация для обеих веток. Сужаем типы только после проверки границ.
-CREATE VIEW IF NOT EXISTS staging.weather_classified AS
+CREATE OR REPLACE VIEW staging.weather_classified
+(
+    dt_iso Nullable(String),
+    city_name Nullable(String),
+    temp Nullable(String),
+    temp_min Nullable(String),
+    temp_max Nullable(String),
+    pressure Nullable(String),
+    humidity Nullable(String),
+    wind_speed Nullable(String),
+    wind_deg Nullable(String),
+    rain_1h Nullable(String),
+    rain_3h Nullable(String),
+    snow_3h Nullable(String),
+    clouds_all Nullable(String),
+    weather_id Nullable(String),
+    weather_main Nullable(String),
+    weather_description Nullable(String),
+    weather_icon Nullable(String),
+    _topic LowCardinality(String),
+    _partition UInt64,
+    _offset UInt64,
+    _message_timestamp Nullable(DateTime64(3, 'Europe/Moscow')),
+    _error Nullable(String),
+    _raw_message Nullable(String),
+    record_inserted_at DateTime64(3, 'Europe/Moscow'),
+    city Nullable(String),
+    category Nullable(String),
+    parsed_time Nullable(DateTime64(0, 'UTC')),
+    n_temp Nullable(Float64),
+    n_temp_min Nullable(Float64),
+    n_temp_max Nullable(Float64),
+    n_pressure Nullable(Float64),
+    n_humidity Nullable(Float64),
+    n_wind_speed Nullable(Float64),
+    n_wind_deg Nullable(Float64),
+    n_rain_1h Nullable(Float64),
+    n_rain_3h Nullable(Float64),
+    n_snow_3h Nullable(Float64),
+    n_clouds_all Nullable(Float64),
+    n_weather_id Nullable(Float64),
+    business_error String
+)
+AS
 SELECT
-    *,
+    dt_iso, city_name, temp, temp_min, temp_max,
+    pressure, humidity, wind_speed, wind_deg, rain_1h,
+    rain_3h, snow_3h, clouds_all, weather_id, weather_main,
+    weather_description, weather_icon, _topic, _partition, _offset,
+    _message_timestamp, _error, _raw_message, record_inserted_at,
     trimBoth(city_name) AS city,
     lowerUTF8(trimBoth(weather_main)) AS category,
     parseDateTime64BestEffortOrNull(dt_iso, 0, 'UTC') AS parsed_time,
@@ -163,9 +210,11 @@ SELECT
         NOT match(ifNull(trimBoth(weather_icon), ''), '^(01|02|03|04|09|10|11|13|50)[dn]?$'), 'bad_weather_icon',
         ''
     ) AS business_error
-FROM staging.weather_raw;
+FROM staging.weather_raw
+WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
+  AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')};
 
-CREATE VIEW IF NOT EXISTS staging.weather_valid_view
+CREATE OR REPLACE VIEW staging.weather_valid_view
 (
     event_time DateTime('UTC'),
     city_name LowCardinality(String),
@@ -210,12 +259,13 @@ SELECT
     assumeNotNull(trimBoth(weather_icon)) AS weather_icon,
     _topic, toUInt8(_partition) AS _partition, _offset,
     record_inserted_at AS raw_record_inserted_at
-FROM staging.weather_classified
-WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
-  AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND _error IS NULL AND business_error = '';
+FROM staging.weather_classified(
+    inserted_at_start = {inserted_at_start:DateTime64(3, 'Europe/Moscow')},
+    inserted_at_end = {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
+)
+WHERE _error IS NULL AND business_error = '';
 
-CREATE VIEW IF NOT EXISTS staging.weather_errors_view
+CREATE OR REPLACE VIEW staging.weather_errors_view
 (
     dt_iso Nullable(String),
     city_name Nullable(String),
@@ -254,10 +304,11 @@ SELECT
         business_error
     ) AS error_reason,
     record_inserted_at AS raw_record_inserted_at
-FROM staging.weather_classified
-WHERE record_inserted_at > {inserted_at_start:DateTime64(3, 'Europe/Moscow')}
-  AND record_inserted_at <= {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
-  AND (_error IS NOT NULL OR business_error != '');
+FROM staging.weather_classified(
+    inserted_at_start = {inserted_at_start:DateTime64(3, 'Europe/Moscow')},
+    inserted_at_end = {inserted_at_end:DateTime64(3, 'Europe/Moscow')}
+)
+WHERE (_error IS NOT NULL OR business_error != '');
 
 -- Часовая и дневная витрины
 -- На один час бывает несколько описаний погоды с одинаковыми измерениями.
@@ -306,7 +357,20 @@ SELECT
 FROM storage.weather_clean
 GROUP BY city_name, hour_utc;
 
-CREATE VIEW IF NOT EXISTS data_marts.weather_hourly_view AS
+CREATE OR REPLACE VIEW data_marts.weather_hourly_view
+(
+    city_name LowCardinality(String),
+    hour_utc DateTime('UTC'),
+    events UInt64,
+    temp_avg_c Float64,
+    temp_min_c Float64,
+    temp_max_c Float64,
+    humidity_avg Float64,
+    rain_mm Float64,
+    wind_max UInt8,
+    wind_p95 Float32
+)
+AS
 SELECT
     city_name, hour_utc,
     countMerge(events_s) AS events,
@@ -321,7 +385,21 @@ FROM data_marts.weather_hourly
 GROUP BY city_name, hour_utc;
 
 -- Сначала объединяем часовые состояния из разных вставок, затем считаем сутки.
-CREATE VIEW IF NOT EXISTS data_marts.weather_daily AS
+CREATE OR REPLACE VIEW data_marts.weather_daily
+(
+    city_name LowCardinality(String),
+    day Date,
+    hours_observed UInt64,
+    event_count UInt64,
+    mean_temp_c Float64,
+    min_temp_c Float64,
+    max_temp_c Float64,
+    mean_humidity Float64,
+    total_rain_mm Float64,
+    max_wind_speed UInt8,
+    p95_hourly_max_wind Float32
+)
+AS
 SELECT
     city_name, toDate(hour_utc, 'Europe/Madrid') AS day,
     count() AS hours_observed,
